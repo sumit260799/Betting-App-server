@@ -1,16 +1,6 @@
 import { pool, query } from '../config/db.js';
 import { initAndSeedDb } from '../db/seed.js';
-import { normalizeOddsConfig } from '../utils/oddsCalculator.js';
-
-function computeWinningPayout(bet, totalPool, winningPool, settlementMode) {
-  if (settlementMode === 'odds') {
-    return Math.round(parseFloat(bet.amount) * parseFloat(bet.odds));
-  }
-  const payoutShare = winningPool > 0
-    ? (parseFloat(bet.amount) / winningPool) * totalPool
-    : parseFloat(bet.amount) * parseFloat(bet.odds);
-  return Math.round(payoutShare);
-}
+import { normalizeOddsConfig, settleMarketBets } from '../utils/oddsCalculator.js';
 
 // Verify admin pin
 export const verifyAdmin = (req, res, next) => {
@@ -186,7 +176,7 @@ export const recordMatchResult = async (req, res) => {
 
     // 1. Settle all active bets for this match
     const stateRes = await client.query('SELECT odds_config FROM tournament_state WHERE id = $1', ['apl_2026']);
-    const { settlementMode } = normalizeOddsConfig(stateRes.rows[0]?.odds_config);
+    const oddsConfig = normalizeOddsConfig(stateRes.rows[0]?.odds_config);
 
     const betsRes = await client.query(
       "SELECT * FROM bets WHERE type = 'match' AND target_id = $1 AND status = 'active' FOR UPDATE",
@@ -195,36 +185,24 @@ export const recordMatchResult = async (req, res) => {
 
     const matchBets = betsRes.rows;
     const totalPool = matchBets.reduce((sum, b) => sum + parseFloat(b.amount), 0);
-    const winningBets = matchBets.filter(b => b.team_id === winnerId);
-    const winningPool = winningBets.reduce((sum, b) => sum + parseFloat(b.amount), 0);
+    const settledBets = settleMarketBets({
+      bets: matchBets,
+      winnerId,
+      isTie: !!isTie,
+      oddsConfig,
+    });
 
-    for (const bet of matchBets) {
-      if (isTie) {
-        // Refund 100%
-        await client.query(
-          "UPDATE bets SET status = 'refunded', payout = $1 WHERE id = $2",
-          [bet.amount, bet.id]
-        );
+    let totalDistributed = 0;
+    for (const settled of settledBets) {
+      await client.query(
+        'UPDATE bets SET status = $1, payout = $2 WHERE id = $3',
+        [settled.status, settled.payout, settled.id]
+      );
+      if ((settled.status === 'won' || settled.status === 'refunded') && settled.payout > 0) {
+        totalDistributed += settled.payout;
         await client.query(
           'UPDATE users SET balance = balance + $1 WHERE id = $2',
-          [bet.amount, bet.user_id]
-        );
-      } else if (bet.team_id === winnerId) {
-        const finalPayout = computeWinningPayout(bet, totalPool, winningPool, settlementMode);
-
-        await client.query(
-          "UPDATE bets SET status = 'won', payout = $1 WHERE id = $2",
-          [finalPayout, bet.id]
-        );
-        await client.query(
-          'UPDATE users SET balance = balance + $1 WHERE id = $2',
-          [finalPayout, bet.user_id]
-        );
-      } else {
-        // Lost bet
-        await client.query(
-          "UPDATE bets SET status = 'lost', payout = 0 WHERE id = $1",
-          [bet.id]
+          [settled.payout, settled.user_id]
         );
       }
     }
@@ -258,7 +236,7 @@ export const recordMatchResult = async (req, res) => {
 
     return res.json({
       success: true,
-      message: `Match result recorded and all bets settled! Total pool distributed: ₹${totalPool}`
+      message: `Match result recorded and all bets settled! Pool: ₹${totalPool}, Paid: ₹${totalDistributed}`
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -505,27 +483,43 @@ export const crownChampion = async (req, res) => {
 
     await client.query('BEGIN');
 
-    // Settle all Stage bets
+    // Settle all Stage bets grouped by stage market (league / semi-final / final)
     const stateRes = await client.query('SELECT odds_config FROM tournament_state WHERE id = $1', ['apl_2026']);
-    const { settlementMode } = normalizeOddsConfig(stateRes.rows[0]?.odds_config);
+    const oddsConfig = normalizeOddsConfig(stateRes.rows[0]?.odds_config);
 
     const stageBetsRes = await client.query(
       "SELECT * FROM bets WHERE type = 'stage' AND status = 'active' FOR UPDATE"
     );
 
     const stageBets = stageBetsRes.rows;
-    const totalPool = stageBets.reduce((sum, b) => sum + parseFloat(b.amount), 0);
-    const winningBets = stageBets.filter(b => b.team_id === championId);
-    const winningPool = winningBets.reduce((sum, b) => sum + parseFloat(b.amount), 0);
-
+    const betsByStage = new Map();
     for (const bet of stageBets) {
-      if (bet.team_id === championId) {
-        const finalPayout = computeWinningPayout(bet, totalPool, winningPool, settlementMode);
+      const key = bet.stage || bet.target_id || 'league';
+      if (!betsByStage.has(key)) betsByStage.set(key, []);
+      betsByStage.get(key).push(bet);
+    }
 
-        await client.query("UPDATE bets SET status = 'won', payout = $1 WHERE id = $2", [finalPayout, bet.id]);
-        await client.query("UPDATE users SET balance = balance + $1 WHERE id = $2", [finalPayout, bet.user_id]);
-      } else {
-        await client.query("UPDATE bets SET status = 'lost', payout = 0 WHERE id = $1", [bet.id]);
+    let totalDistributed = 0;
+    for (const groupBets of betsByStage.values()) {
+      const settledGroup = settleMarketBets({
+        bets: groupBets,
+        winnerId: championId,
+        isTie: false,
+        oddsConfig,
+      });
+      for (const settled of settledGroup) {
+        await client.query('UPDATE bets SET status = $1, payout = $2 WHERE id = $3', [
+          settled.status,
+          settled.payout,
+          settled.id,
+        ]);
+        if (settled.status === 'won' && settled.payout > 0) {
+          totalDistributed += settled.payout;
+          await client.query('UPDATE users SET balance = balance + $1 WHERE id = $2', [
+            settled.payout,
+            settled.user_id,
+          ]);
+        }
       }
     }
 
@@ -540,7 +534,7 @@ export const crownChampion = async (req, res) => {
       success: true,
       message: 'Champion crowned! All stage bets settled and payouts distributed!',
       championId,
-      totalDistributed: totalPool
+      totalDistributed
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -585,12 +579,13 @@ export const updateOddsConfig = async (req, res) => {
   }
 };
 
-// Reset Tournament to initial state
+// Reset Tournament to initial state (and reset all wallet balances to ₹0.00 — zero free credits)
 export const resetTournament = async (req, res) => {
   try {
     await query('DROP TABLE IF EXISTS deposits, withdrawals, bets, team_stats, tournament_state, matches, players, teams, otp_codes CASCADE');
     await initAndSeedDb();
-    return res.json({ success: true, message: 'Tournament completely reset to initial state!' });
+    await query('UPDATE users SET balance = 0.00');
+    return res.json({ success: true, message: 'Tournament completely reset to initial state with ₹0.00 balances!' });
   } catch (err) {
     console.error('resetTournament error:', err);
     return res.status(500).json({ success: false, message: 'Server error' });

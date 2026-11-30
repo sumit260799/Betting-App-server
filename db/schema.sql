@@ -72,14 +72,14 @@ CREATE TABLE IF NOT EXISTS tournament_state (
   champion_id VARCHAR(100),
   top4_teams JSONB DEFAULT '[]',
   finalists JSONB DEFAULT '[]',
-  odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"pool","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":2.5,"withdrawFeePct":10,"stageOdds":{},"matchOdds":{}}'::jsonb
+  odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"pool","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":2.5,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"stageOdds":{},"matchOdds":{}}'::jsonb
 );
 
 ALTER TABLE tournament_state
   ADD COLUMN IF NOT EXISTS team_betting_open BOOLEAN DEFAULT TRUE;
 
 ALTER TABLE tournament_state
-  ADD COLUMN IF NOT EXISTS odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"pool","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":2.5,"withdrawFeePct":10,"stageOdds":{},"matchOdds":{}}'::jsonb;
+  ADD COLUMN IF NOT EXISTS odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"pool","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":2.5,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"stageOdds":{},"matchOdds":{}}'::jsonb;
 
 -- Team Standings / Stats
 CREATE TABLE IF NOT EXISTS team_stats (

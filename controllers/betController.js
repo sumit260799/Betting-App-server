@@ -1,11 +1,11 @@
 import { query, pool } from '../config/db.js';
-import { calculatePoolWithConfig } from '../utils/oddsCalculator.js';
+import { calculatePoolWithConfig, simulateBetImpact } from '../utils/oddsCalculator.js';
 
 // Calculate dynamic or admin-managed odds for a given target and eligible teams
 export async function calculateDynamicOdds(type, targetId, eligibleTeamIds, oddsConfig = null, dbClient = null) {
   const runner = dbClient ? (text, params) => dbClient.query(text, params) : query;
   const betsRes = await runner(
-    'SELECT team_id, amount FROM bets WHERE type = $1 AND target_id = $2 AND status = $3',
+    'SELECT team_id, amount, odds, status FROM bets WHERE type = $1 AND target_id = $2 AND status = $3',
     [type, targetId, 'active']
   );
 
@@ -125,13 +125,15 @@ export const placeBet = async (req, res) => {
       });
     }
 
-    // 4. Calculate Odds
+    // 4. Calculate Execution Odds (post-bet balanced ratio impact)
     const teamRes = await client.query('SELECT name FROM teams WHERE id = $1', [teamId]);
     const teamName = teamRes.rows[0]?.name || teamId;
 
     let eligibleTeams = [];
+    let effectiveStage = stage || state.current_stage;
     if (type === 'stage') {
-      const targetStage = stage || state.current_stage;
+      const targetStage = targetId || stage || state.current_stage;
+      effectiveStage = targetStage;
       if (targetStage === 'league') {
         const allTeams = await client.query('SELECT id FROM teams');
         eligibleTeams = allTeams.rows.map(r => r.id);
@@ -149,12 +151,25 @@ export const placeBet = async (req, res) => {
         });
       }
     } else {
-      const match = (await client.query('SELECT team1_id, team2_id FROM matches WHERE id = $1', [targetId])).rows[0];
+      const match = (await client.query('SELECT team1_id, team2_id, stage FROM matches WHERE id = $1', [targetId])).rows[0];
+      effectiveStage = match.stage || effectiveStage;
       eligibleTeams = [match.team1_id, match.team2_id].filter(Boolean);
     }
 
-    const oddsInfo = await calculateDynamicOdds(type, targetId, eligibleTeams, state.odds_config, client);
-    const estimatedOdds = parseFloat(oddsInfo.teamOdds[teamId] || 2.0);
+    const existingMarketBetsRes = await client.query(
+      'SELECT team_id, amount, odds, status FROM bets WHERE type = $1 AND target_id = $2 AND status = $3',
+      [type, targetId, 'active']
+    );
+    const impact = simulateBetImpact({
+      type,
+      targetId,
+      eligibleTeamIds: eligibleTeams,
+      bets: existingMarketBetsRes.rows,
+      oddsConfig: state.odds_config,
+      teamId,
+      amount: numAmount,
+    });
+    const estimatedOdds = Number(impact.executionOdds || 2.5);
 
     // 5. Deduct balance
     const newBalance = currentBalance - numAmount;
@@ -166,7 +181,7 @@ export const placeBet = async (req, res) => {
       `INSERT INTO bets (id, user_id, user_name, type, target_id, team_id, stage, amount, odds, status, payout)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', 0)
        RETURNING *`,
-      [betId, userId, user.name, type, targetId, teamId, stage, numAmount, estimatedOdds]
+      [betId, userId, user.name, type, targetId, teamId, effectiveStage, numAmount, estimatedOdds]
     );
 
     await client.query('COMMIT');
