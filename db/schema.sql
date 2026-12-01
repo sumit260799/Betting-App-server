@@ -76,30 +76,48 @@ CREATE TABLE IF NOT EXISTS tournament_state (
   champion_id VARCHAR(100),
   top4_teams JSONB DEFAULT '[]',
   finalists JSONB DEFAULT '[]',
-  odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"odds","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":1.95,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"teamBidLimit":10000,"matchBidLimit":10000,"allowPayLater":true,"maxCreditPerPlayer":10000,"stageOdds":{},"matchOdds":{},"stageBidLimits":{},"matchBidLimits":{}}'::jsonb
+  odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"odds","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":1.8,"stageZeroBetOdds":1.9,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"teamBidLimit":10000,"matchBidLimit":10000,"allowPayLater":true,"maxCreditPerPlayer":10000,"stageOdds":{},"matchOdds":{},"stageBidLimits":{},"matchBidLimits":{}}'::jsonb
 );
 
 ALTER TABLE tournament_state
   ADD COLUMN IF NOT EXISTS team_betting_open BOOLEAN DEFAULT TRUE;
 
 ALTER TABLE tournament_state
-  ADD COLUMN IF NOT EXISTS odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"odds","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":1.95,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"teamBidLimit":10000,"matchBidLimit":10000,"allowPayLater":true,"maxCreditPerPlayer":10000,"stageOdds":{},"matchOdds":{},"stageBidLimits":{},"matchBidLimits":{}}'::jsonb;
+  ADD COLUMN IF NOT EXISTS odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"odds","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":1.8,"stageZeroBetOdds":1.9,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"teamBidLimit":10000,"matchBidLimit":10000,"allowPayLater":true,"maxCreditPerPlayer":10000,"stageOdds":{},"matchOdds":{},"stageBidLimits":{},"matchBidLimits":{}}'::jsonb;
 
 UPDATE tournament_state
   SET odds_config = jsonb_set(
-    jsonb_set(odds_config, '{zeroBetOdds}', '1.95'::jsonb, true),
+    jsonb_set(odds_config, '{zeroBetOdds}', '1.8'::jsonb, true),
     '{settlementMode}', '"odds"'::jsonb, true
-  ) || '{"defaultOddsMigratedTo195":true}'::jsonb
+  ) || '{"defaultOddsMigratedTo195":true,"defaultOddsMigratedTo180":true}'::jsonb
   WHERE id = 'apl_2026'
     AND odds_config IS NOT NULL
-    AND COALESCE((odds_config->>'defaultOddsMigratedTo195')::boolean, false) = false
-    AND COALESCE(odds_config->>'zeroBetOdds', '2.5') = '2.5';
+    AND COALESCE((odds_config->>'defaultOddsMigratedTo180')::boolean, false) = false
+    AND COALESCE(odds_config->>'zeroBetOdds', '2.5') IN ('2.5', '1.95');
 
 UPDATE tournament_state
-  SET odds_config = odds_config || '{"defaultOddsMigratedTo195":true}'::jsonb
+  SET odds_config = odds_config || '{"defaultOddsMigratedTo195":true,"defaultOddsMigratedTo180":true}'::jsonb
   WHERE id = 'apl_2026'
     AND odds_config IS NOT NULL
-    AND COALESCE((odds_config->>'defaultOddsMigratedTo195')::boolean, false) = false;
+    AND COALESCE((odds_config->>'defaultOddsMigratedTo180')::boolean, false) = false;
+
+UPDATE tournament_state
+  SET odds_config = jsonb_set(
+    odds_config,
+    '{stageZeroBetOdds}',
+    '1.9'::jsonb,
+    true
+  ) || '{"stageDefaultOddsMigratedTo250":true,"stageDefaultOddsMigratedTo190":true}'::jsonb
+  WHERE id = 'apl_2026'
+    AND odds_config IS NOT NULL
+    AND COALESCE((odds_config->>'stageDefaultOddsMigratedTo190')::boolean, false) = false
+    AND COALESCE(odds_config->>'stageZeroBetOdds', '2.5') IN ('2.5', '1.95');
+
+UPDATE tournament_state
+  SET odds_config = odds_config || '{"stageDefaultOddsMigratedTo250":true,"stageDefaultOddsMigratedTo190":true}'::jsonb
+  WHERE id = 'apl_2026'
+    AND odds_config IS NOT NULL
+    AND COALESCE((odds_config->>'stageDefaultOddsMigratedTo190')::boolean, false) = false;
 
 -- Team Standings / Stats
 CREATE TABLE IF NOT EXISTS team_stats (

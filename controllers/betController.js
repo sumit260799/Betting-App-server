@@ -1,6 +1,7 @@
 import { query, pool } from '../config/db.js';
 import {
   MIN_BID_AMOUNT,
+  MAX_BID_AMOUNT,
   calculatePoolWithConfig,
   simulateBetImpact,
   normalizeOddsConfig,
@@ -44,6 +45,14 @@ export const placeBet = async (req, res) => {
     const numAmount = Number(amount);
     if (!Number.isFinite(numAmount) || numAmount < MIN_BID_AMOUNT) {
       return res.status(400).json({ success: false, message: `Minimum bet amount is ₹${MIN_BID_AMOUNT}.` });
+    }
+    if (numAmount > MAX_BID_AMOUNT) {
+      return res.status(400).json({
+        success: false,
+        isMaxBetExceeded: true,
+        maxBetAmount: MAX_BID_AMOUNT,
+        message: `Maximum bet amount is ₹${MAX_BID_AMOUNT.toLocaleString('en-IN')} per bet.`
+      });
     }
 
     await client.query('BEGIN');
@@ -134,6 +143,33 @@ export const placeBet = async (req, res) => {
         return res.status(400).json({
           success: false,
           message: 'The selected team is not eligible for betting in this stage.'
+        });
+      }
+
+      // One-time bet rule for Team (stage) betting:
+      // Each player may place only ONE active team bet per stage (cannot bet again on same or another team).
+      const existingStageBetRes = await client.query(
+        `SELECT b.id, b.team_id, b.amount, b.odds, t.name AS backed_team_name
+         FROM bets b
+         LEFT JOIN teams t ON b.team_id = t.id
+         WHERE b.user_id = $1
+           AND b.type = 'stage'
+           AND (b.target_id = $2 OR b.stage = $2)
+           AND b.status = 'active'
+         LIMIT 1`,
+        [userId, effectiveStage]
+      );
+
+      if (existingStageBetRes.rows.length > 0) {
+        const existingBet = existingStageBetRes.rows[0];
+        const backedTeamName = existingBet.backed_team_name || existingBet.team_id;
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          success: false,
+          isStageBetAlreadyPlaced: true,
+          existingBetTeamId: existingBet.team_id,
+          existingBetAmount: parseFloat(existingBet.amount),
+          message: `One-time bet rule: You already placed a ₹${parseFloat(existingBet.amount)} team bet on ${backedTeamName} for ${effectiveStage.toUpperCase()}. Players can only bet once per stage in Team Betting.`
         });
       }
     }
@@ -294,7 +330,8 @@ export const placeBet = async (req, res) => {
       teamId,
       amount: numAmount,
     });
-    const estimatedOdds = Number(impact.executionOdds || oddsConfig.zeroBetOdds || 1.95);
+    const fallbackMarketOdds = type === 'stage' ? oddsConfig.stageZeroBetOdds : oddsConfig.zeroBetOdds;
+    const estimatedOdds = Number(impact.executionOdds || fallbackMarketOdds || (type === 'stage' ? 1.9 : 1.8));
 
     // 6. Deduct balance (spends non-winning principal/refunds before touching winning returns)
     const coveredFromWallet = Number(Math.min(Math.max(0, currentBalance), numAmount).toFixed(2));

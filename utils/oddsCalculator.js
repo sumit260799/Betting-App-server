@@ -1,4 +1,5 @@
 export const MIN_BID_AMOUNT = 20;
+export const MAX_BID_AMOUNT = 1000;
 export const DEFAULT_BID_LIMIT = 10000;
 export const MIN_BID_LIMIT = MIN_BID_AMOUNT;
 export const MAX_BID_LIMIT = 10000000;
@@ -8,7 +9,8 @@ export const DEFAULT_ODDS_CONFIG = {
   settlementMode: 'odds', // 'odds' | 'pool'
   minOdds: 1.15,
   maxOdds: 5.0,
-  zeroBetOdds: 1.95,
+  zeroBetOdds: 1.8, // Default opening odds for Match markets (₹)
+  stageZeroBetOdds: 1.9, // Default opening odds for Team / Stage Winner markets (₹)
   houseMarginPct: 5, // Admin book margin % retained from pool (0 - 40%)
   liquidityAnchor: 500, // Virtual depth per team (₹) controlling gradual ratio shift
   withdrawFeePct: 10, // Platform fee % applied on withdraw (0-50)
@@ -56,6 +58,11 @@ export function normalizeOddsConfig(raw) {
   const zeroBetOdds = zeroRaw !== null
     ? clampNumber(zeroRaw, minOdds, maxOdds)
     : clampNumber(DEFAULT_ODDS_CONFIG.zeroBetOdds, minOdds, maxOdds);
+
+  const stageZeroRaw = toPositiveNumber(src.stageZeroBetOdds);
+  const stageZeroBetOdds = stageZeroRaw !== null
+    ? clampNumber(stageZeroRaw, minOdds, maxOdds)
+    : clampNumber(DEFAULT_ODDS_CONFIG.stageZeroBetOdds, minOdds, maxOdds);
 
   const houseMarginPct = parseBoundedNumber(
     src.houseMarginPct,
@@ -163,6 +170,7 @@ export function normalizeOddsConfig(raw) {
     minOdds: Number(minOdds.toFixed(2)),
     maxOdds: Number(maxOdds.toFixed(2)),
     zeroBetOdds: Number(zeroBetOdds.toFixed(2)),
+    stageZeroBetOdds: Number(stageZeroBetOdds.toFixed(2)),
     houseMarginPct,
     liquidityAnchor,
     withdrawFeePct,
@@ -252,7 +260,8 @@ function resolveAnchorOdds(type, targetId, teamId, cfg) {
   if (override !== undefined && override !== null && override > 0) {
     return Number(override);
   }
-  return clampNumber(cfg.zeroBetOdds, cfg.minOdds, cfg.maxOdds);
+  const marketDefault = type === 'stage' ? cfg.stageZeroBetOdds : cfg.zeroBetOdds;
+  return clampNumber(marketDefault, cfg.minOdds, cfg.maxOdds);
 }
 
 /**
@@ -403,11 +412,12 @@ export function simulateBetImpact({
   amount,
 }) {
   const cfg = normalizeOddsConfig(oddsConfig);
+  const marketDefaultOdds = type === 'stage' ? cfg.stageZeroBetOdds : cfg.zeroBetOdds;
   const before = calculatePoolWithConfig({ type, targetId, eligibleTeamIds, bets, oddsConfig: cfg });
   const numericAmount = Number(amount);
 
   if (!teamId || !Number.isFinite(numericAmount) || numericAmount <= 0 || !eligibleTeamIds.includes(teamId)) {
-    const fallbackOdds = Number(before.teamOdds[teamId] || cfg.zeroBetOdds);
+    const fallbackOdds = Number(before.teamOdds[teamId] || marketDefaultOdds);
     return {
       before,
       after: before,
@@ -437,16 +447,16 @@ export function simulateBetImpact({
     oddsConfig: cfg,
   });
 
-  const beforeOdds = Number(before.teamOdds[teamId] || cfg.zeroBetOdds);
+  const beforeOdds = Number(before.teamOdds[teamId] || marketDefaultOdds);
   const afterOdds = Number(after.teamOdds[teamId] || beforeOdds);
-  // Lock at the currently displayed multiplier (e.g. 1.95x -> ₹100 returns ₹195);
+  // Lock at the currently displayed multiplier (e.g. 1.80x match / 1.90x team);
   // future bettors see the shifted post-bet pool odds when dynamic mode is active.
   const executionOdds = beforeOdds;
 
   const opposingMovements = eligibleTeamIds
     .filter((id) => id !== teamId)
     .map((id) => {
-      const bOdds = Number(before.teamOdds[id] || cfg.zeroBetOdds);
+      const bOdds = Number(before.teamOdds[id] || marketDefaultOdds);
       const aOdds = Number(after.teamOdds[id] || bOdds);
       return {
         teamId: id,
@@ -496,6 +506,29 @@ export function hasOpposingPlayerLiquidity(activeBets = [], requireTwoSidedTeams
     }
   }
   return false;
+}
+
+/**
+ * Returns a user's existing active stage (team) bet for the given stage, if any.
+ * Players may place only ONE active team bet per stage.
+ */
+export function getUserActiveStageBet(bets = [], userOrId, stage) {
+  if (!Array.isArray(bets) || !userOrId || !stage) return null;
+  const userId = typeof userOrId === 'object' ? (userOrId.id || userOrId.userId) : userOrId;
+  const userName = typeof userOrId === 'object' ? (userOrId.name || userOrId.userName) : null;
+  if (!userId && !userName) return null;
+
+  return (
+    bets.find((b) => {
+      if (!b || b.type !== 'stage' || b.status !== 'active') return false;
+      const bTarget = b.targetId || b.target_id || b.stage;
+      if (bTarget !== stage && b.stage !== stage) return false;
+      const bUserId = b.userId || b.user_id;
+      const bUserName = b.userName || b.user_name;
+      if (userId && bUserId) return bUserId === userId;
+      return Boolean(userName && bUserName && bUserName === userName);
+    }) || null
+  );
 }
 
 /**

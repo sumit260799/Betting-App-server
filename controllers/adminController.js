@@ -686,7 +686,7 @@ export const updateOddsConfig = async (req, res) => {
 
     await client.query(
       `UPDATE tournament_state SET odds_config = $1 WHERE id = 'apl_2026'`,
-      [JSON.stringify({ ...normalized, defaultOddsMigratedTo195: true })]
+      [JSON.stringify({ ...normalized, defaultOddsMigratedTo195: true, defaultOddsMigratedTo180: true, stageDefaultOddsMigratedTo250: true, stageDefaultOddsMigratedTo190: true })]
     );
     await client.query('COMMIT');
 
@@ -750,7 +750,7 @@ export const updateBidLimits = async (req, res) => {
 
     await client.query(
       `UPDATE tournament_state SET odds_config = $1 WHERE id = 'apl_2026'`,
-      [JSON.stringify({ ...normalized, defaultOddsMigratedTo195: true })]
+      [JSON.stringify({ ...normalized, defaultOddsMigratedTo195: true, defaultOddsMigratedTo180: true, stageDefaultOddsMigratedTo250: true, stageDefaultOddsMigratedTo190: true })]
     );
     await client.query('COMMIT');
 
