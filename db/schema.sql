@@ -6,9 +6,13 @@ CREATE TABLE IF NOT EXISTS users (
   email VARCHAR(255) UNIQUE NOT NULL,
   name VARCHAR(100) NOT NULL,
   balance NUMERIC(12,2) DEFAULT 0.00,
+  winnings_balance NUMERIC(12,2) DEFAULT 0.00,
   role VARCHAR(20) DEFAULT 'player',
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE users
+  ADD COLUMN IF NOT EXISTS winnings_balance NUMERIC(12,2);
 
 -- OTP Codes table
 CREATE TABLE IF NOT EXISTS otp_codes (
@@ -72,14 +76,30 @@ CREATE TABLE IF NOT EXISTS tournament_state (
   champion_id VARCHAR(100),
   top4_teams JSONB DEFAULT '[]',
   finalists JSONB DEFAULT '[]',
-  odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"pool","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":2.5,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"stageOdds":{},"matchOdds":{}}'::jsonb
+  odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"odds","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":1.95,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"teamBidLimit":10000,"matchBidLimit":10000,"allowPayLater":true,"maxCreditPerPlayer":10000,"stageOdds":{},"matchOdds":{},"stageBidLimits":{},"matchBidLimits":{}}'::jsonb
 );
 
 ALTER TABLE tournament_state
   ADD COLUMN IF NOT EXISTS team_betting_open BOOLEAN DEFAULT TRUE;
 
 ALTER TABLE tournament_state
-  ADD COLUMN IF NOT EXISTS odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"pool","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":2.5,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"stageOdds":{},"matchOdds":{}}'::jsonb;
+  ADD COLUMN IF NOT EXISTS odds_config JSONB DEFAULT '{"mode":"dynamic","settlementMode":"odds","minOdds":1.15,"maxOdds":5.0,"zeroBetOdds":1.95,"houseMarginPct":5,"liquidityAnchor":500,"withdrawFeePct":10,"teamBidLimit":10000,"matchBidLimit":10000,"allowPayLater":true,"maxCreditPerPlayer":10000,"stageOdds":{},"matchOdds":{},"stageBidLimits":{},"matchBidLimits":{}}'::jsonb;
+
+UPDATE tournament_state
+  SET odds_config = jsonb_set(
+    jsonb_set(odds_config, '{zeroBetOdds}', '1.95'::jsonb, true),
+    '{settlementMode}', '"odds"'::jsonb, true
+  ) || '{"defaultOddsMigratedTo195":true}'::jsonb
+  WHERE id = 'apl_2026'
+    AND odds_config IS NOT NULL
+    AND COALESCE((odds_config->>'defaultOddsMigratedTo195')::boolean, false) = false
+    AND COALESCE(odds_config->>'zeroBetOdds', '2.5') = '2.5';
+
+UPDATE tournament_state
+  SET odds_config = odds_config || '{"defaultOddsMigratedTo195":true}'::jsonb
+  WHERE id = 'apl_2026'
+    AND odds_config IS NOT NULL
+    AND COALESCE((odds_config->>'defaultOddsMigratedTo195')::boolean, false) = false;
 
 -- Team Standings / Stats
 CREATE TABLE IF NOT EXISTS team_stats (
@@ -102,11 +122,36 @@ CREATE TABLE IF NOT EXISTS bets (
   team_id VARCHAR(100) NOT NULL,
   stage VARCHAR(50) NOT NULL,
   amount NUMERIC(12,2) NOT NULL,
+  paid_amount NUMERIC(12,2) DEFAULT 0.00, -- amount covered by verified wallet balance
+  paid_from_winnings NUMERIC(12,2) DEFAULT 0.00, -- wallet stake portion deducted from winning returns
   odds NUMERIC(8,2) NOT NULL,
-  status VARCHAR(20) DEFAULT 'active', -- 'active', 'won', 'lost', 'refunded'
+  status VARCHAR(20) DEFAULT 'active', -- 'active', 'won', 'lost', 'refunded', 'revoked', 'disqualified'
   payout NUMERIC(12,2) DEFAULT 0.00,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE bets
+  ADD COLUMN IF NOT EXISTS paid_amount NUMERIC(12,2);
+
+ALTER TABLE bets
+  ADD COLUMN IF NOT EXISTS paid_from_winnings NUMERIC(12,2) DEFAULT 0.00;
+
+UPDATE bets
+  SET paid_amount = amount
+  WHERE paid_amount IS NULL;
+
+ALTER TABLE bets
+  ALTER COLUMN paid_amount SET DEFAULT 0.00;
+
+UPDATE users u
+  SET winnings_balance = LEAST(
+    GREATEST(0.00, COALESCE(u.balance, 0.00)),
+    COALESCE((SELECT SUM(b.payout) FROM bets b WHERE b.user_id = u.id AND b.status = 'won'), 0.00)
+  )
+  WHERE u.winnings_balance IS NULL;
+
+ALTER TABLE users
+  ALTER COLUMN winnings_balance SET DEFAULT 0.00;
 
 CREATE INDEX IF NOT EXISTS idx_bets_user_id ON bets(user_id);
 CREATE INDEX IF NOT EXISTS idx_bets_target_id ON bets(target_id);
@@ -141,6 +186,7 @@ CREATE TABLE IF NOT EXISTS withdrawals (
   player_name VARCHAR(100) NOT NULL,
   player_email VARCHAR(255) NOT NULL,
   gross_amount NUMERIC(12,2) NOT NULL,
+  feeable_amount NUMERIC(12,2) DEFAULT 0.00,
   fee_pct NUMERIC(5,2) NOT NULL DEFAULT 10.00,
   fee_amount NUMERIC(12,2) NOT NULL,
   net_amount NUMERIC(12,2) NOT NULL,
@@ -153,6 +199,8 @@ CREATE TABLE IF NOT EXISTS withdrawals (
   processed_at TIMESTAMP
 );
 
+ALTER TABLE withdrawals
+  ADD COLUMN IF NOT EXISTS feeable_amount NUMERIC(12,2) DEFAULT 0.00;
 ALTER TABLE withdrawals
   ADD COLUMN IF NOT EXISTS payout_method VARCHAR(30) DEFAULT 'UPI';
 ALTER TABLE withdrawals

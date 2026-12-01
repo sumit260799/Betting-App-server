@@ -1,14 +1,25 @@
+export const MIN_BID_AMOUNT = 20;
+export const DEFAULT_BID_LIMIT = 10000;
+export const MIN_BID_LIMIT = MIN_BID_AMOUNT;
+export const MAX_BID_LIMIT = 10000000;
+
 export const DEFAULT_ODDS_CONFIG = {
   mode: 'dynamic', // 'dynamic' | 'fixed'
-  settlementMode: 'pool', // 'pool' | 'odds'
+  settlementMode: 'odds', // 'odds' | 'pool'
   minOdds: 1.15,
   maxOdds: 5.0,
-  zeroBetOdds: 2.5,
+  zeroBetOdds: 1.95,
   houseMarginPct: 5, // Admin book margin % retained from pool (0 - 40%)
   liquidityAnchor: 500, // Virtual depth per team (₹) controlling gradual ratio shift
   withdrawFeePct: 10, // Platform fee % applied on withdraw (0-50)
+  teamBidLimit: DEFAULT_BID_LIMIT, // Default max total bid per team in Stage Winner markets (₹)
+  matchBidLimit: DEFAULT_BID_LIMIT, // Default max total bid per team in Match markets (₹)
+  allowPayLater: true, // Allow players to bid first and add pending UPI wallet funds before betting closes
+  maxCreditPerPlayer: DEFAULT_BID_LIMIT, // Max unpaid active bet credit allowed per player (₹)
   stageOdds: {}, // { [teamId]: number }
   matchOdds: {}, // { [matchId]: { [teamId]: number } }
+  stageBidLimits: {}, // { [teamId]: number }
+  matchBidLimits: {}, // { [matchId]: { [teamId]: number } }
 };
 
 function toPositiveNumber(value) {
@@ -31,10 +42,12 @@ function parseBoundedNumber(raw, fallback, min, max, decimals = 2) {
 export function normalizeOddsConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const mode = src.mode === 'fixed' ? 'fixed' : 'dynamic';
-  const settlementMode = src.settlementMode === 'odds' ? 'odds' : 'pool';
+  const settlementMode = ['pool', 'odds'].includes(src.settlementMode)
+    ? src.settlementMode
+    : DEFAULT_ODDS_CONFIG.settlementMode;
 
   const minRaw = toPositiveNumber(src.minOdds);
-  const minOdds = minRaw !== null ? Math.max(1.01, minRaw) : DEFAULT_ODDS_CONFIG.minOdds;
+  const minOdds = minRaw !== null ? Math.max(0.01, minRaw) : DEFAULT_ODDS_CONFIG.minOdds;
 
   const maxRaw = toPositiveNumber(src.maxOdds);
   const maxOdds = maxRaw !== null ? Math.max(minOdds, maxRaw) : Math.max(minOdds, DEFAULT_ODDS_CONFIG.maxOdds);
@@ -68,11 +81,60 @@ export function normalizeOddsConfig(raw) {
     2
   );
 
+  const teamBidLimit = parseBoundedNumber(
+    src.teamBidLimit,
+    DEFAULT_ODDS_CONFIG.teamBidLimit,
+    MIN_BID_LIMIT,
+    MAX_BID_LIMIT,
+    0
+  );
+
+  const matchBidLimit = parseBoundedNumber(
+    src.matchBidLimit,
+    DEFAULT_ODDS_CONFIG.matchBidLimit,
+    MIN_BID_LIMIT,
+    MAX_BID_LIMIT,
+    0
+  );
+
+  const allowPayLater = src.allowPayLater === undefined ? DEFAULT_ODDS_CONFIG.allowPayLater : Boolean(src.allowPayLater);
+
+  const maxCreditPerPlayer = parseBoundedNumber(
+    src.maxCreditPerPlayer,
+    DEFAULT_ODDS_CONFIG.maxCreditPerPlayer,
+    MIN_BID_LIMIT,
+    MAX_BID_LIMIT,
+    0
+  );
+
+  const cleanTeamBidMap = (mapObj) => {
+    const cleaned = {};
+    if (!mapObj || typeof mapObj !== 'object') return cleaned;
+    for (const [teamId, val] of Object.entries(mapObj)) {
+      const n = toPositiveNumber(val);
+      if (n !== null) {
+        cleaned[teamId] = Math.round(clampNumber(n, MIN_BID_LIMIT, MAX_BID_LIMIT));
+      }
+    }
+    return cleaned;
+  };
+
+  const stageBidLimits = cleanTeamBidMap(src.stageBidLimits);
+  const matchBidLimits = {};
+  if (src.matchBidLimits && typeof src.matchBidLimits === 'object') {
+    for (const [matchId, teamMap] of Object.entries(src.matchBidLimits)) {
+      const cleanedTeams = cleanTeamBidMap(teamMap);
+      if (Object.keys(cleanedTeams).length > 0) {
+        matchBidLimits[matchId] = cleanedTeams;
+      }
+    }
+  }
+
   const stageOdds = {};
   if (src.stageOdds && typeof src.stageOdds === 'object') {
     for (const [teamId, val] of Object.entries(src.stageOdds)) {
       const n = toPositiveNumber(val);
-      if (n !== null && n >= 1.01) {
+      if (n !== null && n >= 0.01) {
         stageOdds[teamId] = Number(n.toFixed(2));
       }
     }
@@ -85,7 +147,7 @@ export function normalizeOddsConfig(raw) {
       const cleanedTeams = {};
       for (const [teamId, val] of Object.entries(teamMap)) {
         const n = toPositiveNumber(val);
-        if (n !== null && n >= 1.01) {
+        if (n !== null && n >= 0.01) {
           cleanedTeams[teamId] = Number(n.toFixed(2));
         }
       }
@@ -104,8 +166,81 @@ export function normalizeOddsConfig(raw) {
     houseMarginPct,
     liquidityAnchor,
     withdrawFeePct,
+    teamBidLimit,
+    matchBidLimit,
+    allowPayLater,
+    maxCreditPerPlayer,
     stageOdds,
     matchOdds,
+    stageBidLimits,
+    matchBidLimits,
+  };
+}
+
+/**
+ * Computes paid/unpaid breakdown for any bet row (supports legacy rows without paid_amount).
+ */
+export function getBetPaymentInfo(bet) {
+  const amount = Number(bet?.amount || 0);
+  const rawPaid = bet?.paid_amount ?? bet?.paidAmount;
+  const paidAmount = rawPaid === undefined || rawPaid === null
+    ? amount
+    : Number(Math.min(amount, Math.max(0, Number(rawPaid) || 0)).toFixed(2));
+  const unpaidAmount = Number(Math.max(0, amount - paidAmount).toFixed(2));
+  const isPaid = unpaidAmount <= 0.009;
+  const paymentStatus = bet?.status === 'revoked'
+    ? 'revoked'
+    : isPaid
+      ? 'paid'
+      : paidAmount > 0
+        ? 'partial'
+        : 'unpaid';
+
+  return {
+    amount,
+    paidAmount,
+    unpaidAmount,
+    isPaid,
+    paymentStatus,
+  };
+}
+
+/**
+ * Resolves the effective max total bid cap (₹) for a specific team in a stage or match market.
+ */
+export function resolveTeamBidLimit(type, targetId, teamId, oddsConfig) {
+  const cfg = normalizeOddsConfig(oddsConfig);
+  if (type === 'stage') {
+    const override = cfg.stageBidLimits[teamId];
+    return override !== undefined ? override : cfg.teamBidLimit;
+  }
+  const override = cfg.matchBidLimits[targetId]?.[teamId];
+  return override !== undefined ? override : cfg.matchBidLimit;
+}
+
+/**
+ * Computes active pool utilization and remaining capacity against a team's bid limit.
+ */
+export function getTeamBidCapStatus({ type, targetId, teamId, bets = [], oddsConfig, minBet = MIN_BID_AMOUNT }) {
+  const cap = resolveTeamBidLimit(type, targetId, teamId, oddsConfig);
+  const used = Number(
+    bets
+      .filter((b) => (b.team_id === teamId || b.teamId === teamId) && (b.status === undefined || b.status === 'active'))
+      .reduce((sum, b) => sum + Number(b.amount || 0), 0)
+      .toFixed(2)
+  );
+  const remaining = Number(Math.max(0, cap - used).toFixed(2));
+  const isCapReached = used >= cap;
+  const isFull = remaining < minBet;
+  const utilizationPct = cap > 0 ? Math.min(100, Number(((used / cap) * 100).toFixed(1))) : 100;
+
+  return {
+    cap,
+    used,
+    remaining,
+    isCapReached,
+    isFull,
+    utilizationPct,
   };
 }
 
@@ -114,7 +249,7 @@ function resolveAnchorOdds(type, targetId, teamId, cfg) {
     ? cfg.stageOdds[teamId]
     : cfg.matchOdds[targetId]?.[teamId];
 
-  if (override !== undefined && override !== null && override >= 1.01) {
+  if (override !== undefined && override !== null && override > 0) {
     return Number(override);
   }
   return clampNumber(cfg.zeroBetOdds, cfg.minOdds, cfg.maxOdds);
@@ -125,21 +260,35 @@ function resolveAnchorOdds(type, targetId, teamId, cfg) {
  */
 export function calculatePoolWithConfig({ type, targetId, eligibleTeamIds = [], bets = [], oddsConfig }) {
   const cfg = normalizeOddsConfig(oddsConfig);
-  const totalPool = bets.reduce((sum, b) => sum + Number(b.amount || 0), 0);
+  const validBets = bets.filter((b) => b.status !== 'revoked');
+  const totalPool = validBets.reduce((sum, b) => sum + Number(b.amount || 0), 0);
+  const defaultBidLimit = type === 'stage' ? cfg.teamBidLimit : cfg.matchBidLimit;
 
   const teamBets = {};
+  const teamActiveBets = {};
   const teamPercentages = {};
   const teamOdds = {};
   const openingOdds = {};
+  const teamCaps = {};
+  const teamRemainingCaps = {};
+  const teamFullMap = {};
+  const teamCapUtilization = {};
 
   if (!eligibleTeamIds || eligibleTeamIds.length === 0) {
     return {
       totalPool,
       teamBets,
+      teamActiveBets,
       teamPercentages,
       teamOdds,
       openingOdds,
-      betsCount: bets.length,
+      teamCaps,
+      teamRemainingCaps,
+      teamFullMap,
+      teamCapUtilization,
+      defaultBidLimit,
+      allTeamsFull: false,
+      betsCount: validBets.length,
       houseMarginPct: cfg.houseMarginPct,
       adminProjectedProfit: { minProfit: 0, maxProfit: 0, marginAmount: 0 },
     };
@@ -147,13 +296,22 @@ export function calculatePoolWithConfig({ type, targetId, eligibleTeamIds = [], 
 
   let eligibleTotalPool = 0;
   eligibleTeamIds.forEach((id) => {
-    const teamTotal = bets
+    const teamTotal = validBets
       .filter((b) => b.team_id === id || b.teamId === id)
       .reduce((sum, b) => sum + Number(b.amount || 0), 0);
     teamBets[id] = teamTotal;
     eligibleTotalPool += teamTotal;
     openingOdds[id] = resolveAnchorOdds(type, targetId, id, cfg).toFixed(2);
+
+    const capStatus = getTeamBidCapStatus({ type, targetId, teamId: id, bets: validBets, oddsConfig: cfg });
+    teamCaps[id] = capStatus.cap;
+    teamActiveBets[id] = capStatus.used;
+    teamRemainingCaps[id] = capStatus.remaining;
+    teamFullMap[id] = capStatus.isFull;
+    teamCapUtilization[id] = capStatus.utilizationPct;
   });
+
+  const allTeamsFull = eligibleTeamIds.every((id) => teamFullMap[id]);
 
   eligibleTeamIds.forEach((id) => {
     const teamTotal = teamBets[id];
@@ -198,7 +356,7 @@ export function calculatePoolWithConfig({ type, targetId, eligibleTeamIds = [], 
   const profits = eligibleTeamIds.map((id) => {
     const teamTotal = teamBets[id];
     if (cfg.settlementMode === 'odds') {
-      const liability = bets
+      const liability = validBets
         .filter((b) => (b.team_id === id || b.teamId === id) && (b.status === undefined || b.status === 'active'))
         .reduce((sum, b) => sum + Number(b.amount || 0) * Number(b.odds || teamOdds[id]), 0);
       return Math.round(totalPool - liability);
@@ -216,10 +374,17 @@ export function calculatePoolWithConfig({ type, targetId, eligibleTeamIds = [], 
   return {
     totalPool,
     teamBets,
+    teamActiveBets,
     teamPercentages,
     teamOdds,
     openingOdds,
-    betsCount: bets.length,
+    teamCaps,
+    teamRemainingCaps,
+    teamFullMap,
+    teamCapUtilization,
+    defaultBidLimit,
+    allTeamsFull,
+    betsCount: validBets.length,
     houseMarginPct: cfg.houseMarginPct,
     adminProjectedProfit,
   };
@@ -274,7 +439,9 @@ export function simulateBetImpact({
 
   const beforeOdds = Number(before.teamOdds[teamId] || cfg.zeroBetOdds);
   const afterOdds = Number(after.teamOdds[teamId] || beforeOdds);
-  const executionOdds = cfg.mode === 'fixed' ? beforeOdds : afterOdds;
+  // Lock at the currently displayed multiplier (e.g. 1.95x -> ₹100 returns ₹195);
+  // future bettors see the shifted post-bet pool odds when dynamic mode is active.
+  const executionOdds = beforeOdds;
 
   const opposingMovements = eligibleTeamIds
     .filter((id) => id !== teamId)
@@ -300,11 +467,95 @@ export function simulateBetImpact({
 }
 
 /**
- * Settles a list of market bets according to oddsConfig (respecting houseMarginPct & zero-winner-loss protection).
+ * Checks whether a market has genuine opposing liquidity:
+ * at least 2 distinct players betting on at least 2 different teams.
  */
-export function settleMarketBets({ bets = [], winnerId, isTie = false, oddsConfig }) {
+export function hasOpposingPlayerLiquidity(activeBets = [], requireTwoSidedTeams = []) {
+  if (!Array.isArray(activeBets) || activeBets.length < 2) return false;
+  const enforceTeamSet = Array.isArray(requireTwoSidedTeams) && requireTwoSidedTeams.length === 2
+    ? new Set(requireTwoSidedTeams)
+    : null;
+
+  for (let i = 0; i < activeBets.length; i += 1) {
+    const a = activeBets[i];
+    const teamA = a.teamId || a.team_id;
+    const userA = a.userId || a.user_id || a.userName || a.user_name;
+    if (!teamA || !userA) continue;
+    if (enforceTeamSet && !enforceTeamSet.has(teamA)) continue;
+
+    for (let j = i + 1; j < activeBets.length; j += 1) {
+      const b = activeBets[j];
+      const teamB = b.teamId || b.team_id;
+      const userB = b.userId || b.user_id || b.userName || b.user_name;
+      if (!teamB || !userB) continue;
+      if (enforceTeamSet && !enforceTeamSet.has(teamB)) continue;
+
+      if (teamA !== teamB && userA !== userB) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes withdrawal fee breakdown:
+ * platform fee ONLY applies to money returned from winning payouts (`winningsBalance`),
+ * NEVER to deposited principal or disqualified/refunded stakes.
+ */
+export function calculateWithdrawalBreakdown({
+  grossAmount,
+  winningsBalance = 0,
+  withdrawFeePct = 10,
+}) {
+  const gross = Number(Number(grossAmount || 0).toFixed(2));
+  const availableWinnings = Number(Math.max(0, Number(winningsBalance || 0)).toFixed(2));
+  const feePct = Number(withdrawFeePct ?? 10);
+  const feeableAmount = Number(Math.min(gross, availableWinnings).toFixed(2));
+  const feeFreeAmount = Number(Math.max(0, gross - feeableAmount).toFixed(2));
+  const feeAmount = Number(((feeableAmount * feePct) / 100).toFixed(2));
+  const netAmount = Number((gross - feeAmount).toFixed(2));
+
+  return {
+    grossAmount: gross,
+    feeableAmount,
+    feeFreeAmount,
+    feePct,
+    feeAmount,
+    netAmount,
+  };
+}
+
+/**
+ * Settles a list of market bets according to oddsConfig.
+ * Enforces minimum 2 distinct players betting on different teams (`requireOpposingPlayers = true`):
+ * otherwise active bids are disqualified (`status = 'disqualified'`) and stakes are returned with ₹0 profit.
+ */
+export function settleMarketBets({
+  bets = [],
+  winnerId,
+  isTie = false,
+  oddsConfig,
+  requireTwoSidedTeams = [],
+  requireOpposingPlayers = true,
+}) {
   const cfg = normalizeOddsConfig(oddsConfig);
   const activeBets = bets.filter((b) => b.status === 'active');
+
+  if (requireOpposingPlayers && activeBets.length > 0) {
+    const qualified = hasOpposingPlayerLiquidity(activeBets, requireTwoSidedTeams);
+    if (!qualified) {
+      return bets.map((bet) => {
+        if (bet.status !== 'active') return bet;
+        return {
+          ...bet,
+          status: 'disqualified',
+          payout: Number(Number(bet.amount || 0).toFixed(2)),
+        };
+      });
+    }
+  }
+
   const totalPool = activeBets.reduce((sum, b) => sum + Number(b.amount || 0), 0);
   const winningPool = isTie
     ? 0
@@ -326,12 +577,12 @@ export function settleMarketBets({ bets = [], winnerId, isTie = false, oddsConfi
     const betTeamId = bet.team_id || bet.teamId;
     if (betTeamId === winnerId) {
       if (cfg.settlementMode === 'odds') {
-        return { ...bet, status: 'won', payout: Math.round(stake * Number(bet.odds || 1)) };
+        return { ...bet, status: 'won', payout: Number((stake * Number(bet.odds || 1)).toFixed(2)) };
       }
       const payoutShare = winningPool > 0
         ? (stake / winningPool) * distributablePool
         : stake * Number(bet.odds || 1);
-      return { ...bet, status: 'won', payout: Math.round(payoutShare) };
+      return { ...bet, status: 'won', payout: Number(payoutShare.toFixed(2)) };
     }
     return { ...bet, status: 'lost', payout: 0 };
   });

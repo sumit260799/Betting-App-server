@@ -1,6 +1,18 @@
 import { pool, query } from '../config/db.js';
 import { initAndSeedDb } from '../db/seed.js';
-import { normalizeOddsConfig, settleMarketBets } from '../utils/oddsCalculator.js';
+import {
+  MIN_BID_LIMIT,
+  MAX_BID_LIMIT,
+  normalizeOddsConfig,
+  settleMarketBets,
+  getBetPaymentInfo,
+} from '../utils/oddsCalculator.js';
+import {
+  allocateFundsToUnpaidBets,
+  revokeUnpaidBets,
+  creditSettledBetPayout,
+  finalizeTournamentChampion,
+} from '../utils/betPaymentLedger.js';
 
 // Verify admin pin
 export const verifyAdmin = (req, res, next) => {
@@ -31,6 +43,7 @@ export const getAdminBets = async (req, res) => {
         t.primary_color AS team_color,
         b.stage,
         b.amount,
+        COALESCE(b.paid_amount, b.amount) AS paid_amount,
         b.odds,
         b.status,
         b.payout,
@@ -52,33 +65,43 @@ export const getAdminBets = async (req, res) => {
       ORDER BY b.created_at DESC`
     );
 
-    const bets = betsRes.rows.map(r => ({
-      id: r.id,
-      userId: r.user_id,
-      playerName: r.player_name,
-      playerEmail: r.player_email,
-      playerBalance: r.player_balance !== null ? parseFloat(r.player_balance) : null,
-      type: r.type,
-      targetId: r.target_id,
-      teamId: r.team_id,
-      teamName: r.team_name,
-      teamShortName: r.team_short_name,
-      teamColor: r.team_color,
-      stage: r.stage,
-      amount: parseFloat(r.amount),
-      odds: parseFloat(r.odds),
-      status: r.status,
-      payout: parseFloat(r.payout || 0),
-      createdAt: r.created_at,
-      matchNumber: r.match_number,
-      matchTitle: r.match_title,
-      matchTime: r.match_time,
-      matchStatus: r.match_status,
-      team1Name: r.team1_name,
-      team1ShortName: r.team1_short_name,
-      team2Name: r.team2_name,
-      team2ShortName: r.team2_short_name,
-    }));
+    const bets = betsRes.rows.map(r => {
+      const payment = getBetPaymentInfo({
+        amount: parseFloat(r.amount),
+        paid_amount: parseFloat(r.paid_amount),
+        status: r.status,
+      });
+      return {
+        id: r.id,
+        userId: r.user_id,
+        playerName: r.player_name,
+        playerEmail: r.player_email,
+        playerBalance: r.player_balance !== null ? parseFloat(r.player_balance) : null,
+        type: r.type,
+        targetId: r.target_id,
+        teamId: r.team_id,
+        teamName: r.team_name,
+        teamShortName: r.team_short_name,
+        teamColor: r.team_color,
+        stage: r.stage,
+        amount: payment.amount,
+        paidAmount: payment.paidAmount,
+        unpaidAmount: payment.unpaidAmount,
+        paymentStatus: payment.paymentStatus,
+        odds: parseFloat(r.odds),
+        status: r.status,
+        payout: parseFloat(r.payout || 0),
+        createdAt: r.created_at,
+        matchNumber: r.match_number,
+        matchTitle: r.match_title,
+        matchTime: r.match_time,
+        matchStatus: r.match_status,
+        team1Name: r.team1_name,
+        team1ShortName: r.team1_short_name,
+        team2Name: r.team2_name,
+        team2ShortName: r.team2_short_name,
+      };
+    });
 
     return res.json({ success: true, bets });
   } catch (err) {
@@ -87,74 +110,165 @@ export const getAdminBets = async (req, res) => {
   }
 };
 
-// Toggle Global Betting (stops/resumes all team + match betting)
+// Toggle Global Betting (stops/resumes all team + match betting; optionally revokes unpaid bets when stopping)
 export const toggleGlobalBetting = async (req, res) => {
+  const client = await pool.connect();
   try {
     const isOpen = Boolean(req.body?.isOpen);
-    await query(
+    const shouldRevokeUnpaid = !isOpen && Boolean(req.body?.revokeUnpaid);
+
+    await client.query('BEGIN');
+    await client.query(
       'UPDATE tournament_state SET global_betting_open = $1 WHERE id = $2',
       [isOpen, 'apl_2026']
     );
 
-    // Also update all upcoming matches
     if (!isOpen) {
-      await query("UPDATE matches SET betting_open = false WHERE status = 'upcoming'");
+      await client.query("UPDATE matches SET betting_open = false WHERE status = 'upcoming'");
     } else {
-      await query("UPDATE matches SET betting_open = true WHERE status = 'upcoming'");
+      await client.query("UPDATE matches SET betting_open = true WHERE status = 'upcoming'");
     }
+
+    let revokedSummary = { revokedCount: 0, totalRevokedStake: 0 };
+    if (shouldRevokeUnpaid) {
+      revokedSummary = await revokeUnpaidBets(client, { scope: 'all' });
+    }
+
+    await client.query('COMMIT');
+
+    const revokeSuffix = revokedSummary.revokedCount > 0
+      ? ` Revoked ${revokedSummary.revokedCount} unpaid bet(s) (₹${revokedSummary.totalRevokedStake}).`
+      : '';
 
     return res.json({
       success: true,
-      message: `Global betting has been ${isOpen ? 'OPENED' : 'STOPPED'} by organizer.`,
-      globalBettingOpen: isOpen
+      message: `Global betting has been ${isOpen ? 'OPENED' : 'STOPPED'} by organizer.${revokeSuffix}`,
+      globalBettingOpen: isOpen,
+      revokedCount: revokedSummary.revokedCount,
+      totalRevokedStake: revokedSummary.totalRevokedStake,
     });
   } catch (err) {
+    await client.query('ROLLBACK');
     console.error('toggleGlobalBetting error:', err);
     return res.status(500).json({ success: false, message: 'Server error' });
+  } finally {
+    client.release();
   }
 };
 
 // Toggle Team / Stage Winner Betting independently from Match Betting
 export const toggleTeamBetting = async (req, res) => {
+  const client = await pool.connect();
   try {
     const isOpen = Boolean(req.body?.isOpen);
-    await query(
+    const shouldRevokeUnpaid = !isOpen && Boolean(req.body?.revokeUnpaid);
+
+    await client.query('BEGIN');
+    await client.query(
       'UPDATE tournament_state SET team_betting_open = $1 WHERE id = $2',
       [isOpen, 'apl_2026']
     );
 
+    let revokedSummary = { revokedCount: 0, totalRevokedStake: 0 };
+    if (shouldRevokeUnpaid) {
+      revokedSummary = await revokeUnpaidBets(client, { scope: 'stage' });
+    }
+
+    await client.query('COMMIT');
+
+    const revokeSuffix = revokedSummary.revokedCount > 0
+      ? ` Revoked ${revokedSummary.revokedCount} unpaid team bet(s) (₹${revokedSummary.totalRevokedStake}).`
+      : '';
+
     return res.json({
       success: true,
-      message: `Team betting has been ${isOpen ? 'OPENED' : 'STOPPED'} by organizer.`,
-      teamBettingOpen: isOpen
+      message: `Team betting has been ${isOpen ? 'OPENED' : 'STOPPED'} by organizer.${revokeSuffix}`,
+      teamBettingOpen: isOpen,
+      revokedCount: revokedSummary.revokedCount,
+      totalRevokedStake: revokedSummary.totalRevokedStake,
     });
   } catch (err) {
+    await client.query('ROLLBACK');
     console.error('toggleTeamBetting error:', err);
     return res.status(500).json({ success: false, message: 'Server error' });
+  } finally {
+    client.release();
   }
 };
 
-// Toggle Match Betting
+// Toggle Match Betting (optionally revokes unpaid bets in that match when locking)
 export const toggleMatchBetting = async (req, res) => {
+  const client = await pool.connect();
   try {
-    const { matchId, isOpen } = req.body;
-    const matchRes = await query(
+    const { matchId, isOpen, revokeUnpaid } = req.body;
+    const shouldRevokeUnpaid = !isOpen && Boolean(revokeUnpaid);
+
+    await client.query('BEGIN');
+    const matchRes = await client.query(
       'UPDATE matches SET betting_open = $1 WHERE id = $2 RETURNING *',
       [isOpen, matchId]
     );
 
     if (matchRes.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ success: false, message: 'Match not found' });
     }
 
+    let revokedSummary = { revokedCount: 0, totalRevokedStake: 0 };
+    if (shouldRevokeUnpaid) {
+      revokedSummary = await revokeUnpaidBets(client, { scope: 'match', targetId: matchId });
+    }
+
+    await client.query('COMMIT');
+
+    const revokeSuffix = revokedSummary.revokedCount > 0
+      ? ` Revoked ${revokedSummary.revokedCount} unpaid bet(s) (₹${revokedSummary.totalRevokedStake}).`
+      : '';
+
     return res.json({
       success: true,
-      message: `Match #${matchRes.rows[0].match_number} betting is now ${isOpen ? 'OPEN' : 'LOCKED'}.`,
-      match: matchRes.rows[0]
+      message: `Match #${matchRes.rows[0].match_number} betting is now ${isOpen ? 'OPEN' : 'LOCKED'}.${revokeSuffix}`,
+      match: matchRes.rows[0],
+      revokedCount: revokedSummary.revokedCount,
+      totalRevokedStake: revokedSummary.totalRevokedStake,
     });
   } catch (err) {
+    await client.query('ROLLBACK');
     console.error('toggleMatchBetting error:', err);
     return res.status(500).json({ success: false, message: 'Server error' });
+  } finally {
+    client.release();
+  }
+};
+
+// Explicitly revoke unpaid active bets across a scope ('all' | 'stage' | 'match' | 'bet')
+export const revokeUnpaidBetsHandler = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const { scope = 'all', targetId = null, betId = null } = req.body || {};
+    if (!['all', 'stage', 'match', 'bet'].includes(scope)) {
+      return res.status(400).json({ success: false, message: 'Invalid revocation scope.' });
+    }
+
+    await client.query('BEGIN');
+    const summary = await revokeUnpaidBets(client, { scope, targetId, betId });
+    await client.query('COMMIT');
+
+    return res.json({
+      success: true,
+      revokedCount: summary.revokedCount,
+      totalRevokedStake: summary.totalRevokedStake,
+      totalRevokedDebt: summary.totalRevokedDebt,
+      message: summary.revokedCount > 0
+        ? `Revoked ${summary.revokedCount} unpaid bet(s) totaling ₹${summary.totalRevokedStake}.`
+        : 'No unpaid active bets found in this scope.',
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('revokeUnpaidBetsHandler error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to revoke unpaid bets.' });
+  } finally {
+    client.release();
   }
 };
 
@@ -174,7 +288,10 @@ export const recordMatchResult = async (req, res) => {
 
     const match = matchRes.rows[0];
 
-    // 1. Settle all active bets for this match
+    // 1. Revoke any remaining unpaid bets in this match so unpaid bettors cannot receive payouts
+    const revokedSummary = await revokeUnpaidBets(client, { scope: 'match', targetId: matchId });
+
+    // 2. Settle all remaining active (paid) bets for this match
     const stateRes = await client.query('SELECT odds_config FROM tournament_state WHERE id = $1', ['apl_2026']);
     const oddsConfig = normalizeOddsConfig(stateRes.rows[0]?.odds_config);
 
@@ -185,25 +302,29 @@ export const recordMatchResult = async (req, res) => {
 
     const matchBets = betsRes.rows;
     const totalPool = matchBets.reduce((sum, b) => sum + parseFloat(b.amount), 0);
+    const requireTwoSidedTeams = [match.team1_id, match.team2_id].filter(Boolean);
     const settledBets = settleMarketBets({
       bets: matchBets,
       winnerId,
       isTie: !!isTie,
       oddsConfig,
+      requireTwoSidedTeams,
+      requireOpposingPlayers: true,
     });
 
     let totalDistributed = 0;
+    let disqualifiedCount = 0;
     for (const settled of settledBets) {
       await client.query(
         'UPDATE bets SET status = $1, payout = $2 WHERE id = $3',
         [settled.status, settled.payout, settled.id]
       );
-      if ((settled.status === 'won' || settled.status === 'refunded') && settled.payout > 0) {
+      if (settled.status === 'disqualified') {
+        disqualifiedCount += 1;
+      }
+      if (['won', 'refunded', 'disqualified'].includes(settled.status) && settled.payout > 0) {
         totalDistributed += settled.payout;
-        await client.query(
-          'UPDATE users SET balance = balance + $1 WHERE id = $2',
-          [settled.payout, settled.user_id]
-        );
+        await creditSettledBetPayout(client, settled);
       }
     }
 
@@ -232,11 +353,43 @@ export const recordMatchResult = async (req, res) => {
       [isTie ? null : winnerId, !!isTie, team1Score || '0/0', team2Score || '0/0', notes || '', matchId]
     );
 
+    // 4. Auto-crown champion & settle stage bets when the Grand Final finishes with a winner
+    const isGrandFinal = match.id === 'final' || match.stage === 'final';
+    let championSummary = null;
+    if (isGrandFinal && !isTie && winnerId) {
+      const tsRes = await client.query(
+        'SELECT current_stage, champion_id FROM tournament_state WHERE id = $1 FOR UPDATE',
+        ['apl_2026']
+      );
+      const tsRow = tsRes.rows[0];
+      if (!tsRow || tsRow.current_stage !== 'completed' || !tsRow.champion_id) {
+        championSummary = await finalizeTournamentChampion(client, winnerId);
+      } else if (tsRow.champion_id !== winnerId) {
+        await client.query(
+          "UPDATE tournament_state SET champion_id = $1 WHERE id = 'apl_2026'",
+          [winnerId]
+        );
+      }
+    }
+
     await client.query('COMMIT');
+
+    const revokeSuffix = revokedSummary.revokedCount > 0 ? ` (${revokedSummary.revokedCount} unpaid bet(s) revoked)` : '';
+    const championSuffix = championSummary
+      ? ` Champion crowned & stage betting closed (Stage payouts: ₹${championSummary.totalStageDistributed}).`
+      : '';
+    const message = disqualifiedCount > 0
+      ? `Match result recorded! No bids were placed on the opposing team, so ${disqualifiedCount} bid(s) were disqualified and stakes (₹${totalDistributed}) were returned to players.${revokeSuffix}${championSuffix}`
+      : `Match result recorded and all bets settled! Pool: ₹${totalPool}, Paid: ₹${totalDistributed}${revokeSuffix}${championSuffix}`;
 
     return res.json({
       success: true,
-      message: `Match result recorded and all bets settled! Pool: ₹${totalPool}, Paid: ₹${totalDistributed}`
+      message,
+      revokedCount: revokedSummary.revokedCount,
+      disqualifiedCount,
+      disqualifiedOneSided: disqualifiedCount > 0,
+      championCrowned: isGrandFinal && !isTie && winnerId ? winnerId : null,
+      championCompleted: Boolean(isGrandFinal && !isTie && winnerId),
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -483,58 +636,22 @@ export const crownChampion = async (req, res) => {
 
     await client.query('BEGIN');
 
-    // Settle all Stage bets grouped by stage market (league / semi-final / final)
-    const stateRes = await client.query('SELECT odds_config FROM tournament_state WHERE id = $1', ['apl_2026']);
-    const oddsConfig = normalizeOddsConfig(stateRes.rows[0]?.odds_config);
-
-    const stageBetsRes = await client.query(
-      "SELECT * FROM bets WHERE type = 'stage' AND status = 'active' FOR UPDATE"
-    );
-
-    const stageBets = stageBetsRes.rows;
-    const betsByStage = new Map();
-    for (const bet of stageBets) {
-      const key = bet.stage || bet.target_id || 'league';
-      if (!betsByStage.has(key)) betsByStage.set(key, []);
-      betsByStage.get(key).push(bet);
-    }
-
-    let totalDistributed = 0;
-    for (const groupBets of betsByStage.values()) {
-      const settledGroup = settleMarketBets({
-        bets: groupBets,
-        winnerId: championId,
-        isTie: false,
-        oddsConfig,
-      });
-      for (const settled of settledGroup) {
-        await client.query('UPDATE bets SET status = $1, payout = $2 WHERE id = $3', [
-          settled.status,
-          settled.payout,
-          settled.id,
-        ]);
-        if (settled.status === 'won' && settled.payout > 0) {
-          totalDistributed += settled.payout;
-          await client.query('UPDATE users SET balance = balance + $1 WHERE id = $2', [
-            settled.payout,
-            settled.user_id,
-          ]);
-        }
-      }
-    }
-
-    await client.query(
-      "UPDATE tournament_state SET current_stage = 'completed', champion_id = $1 WHERE id = 'apl_2026'",
-      [championId]
-    );
+    const { revokedStageCount, totalStageDistributed, disqualifiedStageCount } = await finalizeTournamentChampion(client, championId);
 
     await client.query('COMMIT');
 
+    const revokeSuffix = revokedStageCount > 0 ? ` (${revokedStageCount} unpaid stage bet(s) revoked)` : '';
+    const stageMsg = disqualifiedStageCount > 0
+      ? `Champion crowned! ${disqualifiedStageCount} stage bet(s) had fewer than 2 opposing players and were disqualified with stakes refunded (₹${totalStageDistributed}).${revokeSuffix}`
+      : `Champion crowned! All stage bets settled and payouts distributed!${revokeSuffix}`;
+
     return res.json({
       success: true,
-      message: 'Champion crowned! All stage bets settled and payouts distributed!',
+      message: stageMsg,
       championId,
-      totalDistributed
+      totalDistributed: totalStageDistributed,
+      revokedCount: revokedStageCount,
+      disqualifiedCount: disqualifiedStageCount,
     });
   } catch (err) {
     await client.query('ROLLBACK');
@@ -559,23 +676,95 @@ export const getOddsConfig = async (req, res) => {
 
 // Update Admin Odds & Return Configuration
 export const updateOddsConfig = async (req, res) => {
+  const client = await pool.connect();
   try {
-    const incoming = req.body?.oddsConfig ?? req.body;
-    const normalized = normalizeOddsConfig(incoming);
+    const incoming = req.body?.oddsConfig ?? req.body ?? {};
+    await client.query('BEGIN');
+    const stateRes = await client.query('SELECT odds_config FROM tournament_state WHERE id = $1 FOR UPDATE', ['apl_2026']);
+    const existing = normalizeOddsConfig(stateRes.rows[0]?.odds_config);
+    const normalized = normalizeOddsConfig({ ...existing, ...incoming });
 
-    await query(
+    await client.query(
       `UPDATE tournament_state SET odds_config = $1 WHERE id = 'apl_2026'`,
-      [JSON.stringify(normalized)]
+      [JSON.stringify({ ...normalized, defaultOddsMigratedTo195: true })]
     );
+    await client.query('COMMIT');
 
     return res.json({
       success: true,
-      message: 'Return multipliers and odds settings updated!',
+      message: 'Return multipliers, bid limits, and odds settings updated!',
       oddsConfig: normalized,
     });
   } catch (err) {
+    await client.query('ROLLBACK');
     console.error('updateOddsConfig error:', err);
     return res.status(500).json({ success: false, message: 'Failed to update odds configuration.' });
+  } finally {
+    client.release();
+  }
+};
+
+// Update Team & Match Bid Limits + Pay-Later Policy (Admin pool balance controls)
+export const updateBidLimits = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const {
+      teamBidLimit,
+      matchBidLimit,
+      stageBidLimits,
+      matchBidLimits,
+      allowPayLater,
+      maxCreditPerPlayer,
+    } = req.body || {};
+
+    const validateLimitField = (val, label) => {
+      if (val === undefined) return null;
+      const num = Number(val);
+      if (!Number.isFinite(num) || num < MIN_BID_LIMIT || num > MAX_BID_LIMIT) {
+        return `${label} must be between ₹${MIN_BID_LIMIT} and ₹${MAX_BID_LIMIT.toLocaleString('en-IN')}.`;
+      }
+      return null;
+    };
+
+    const errTeam = validateLimitField(teamBidLimit, 'Team bid limit');
+    const errMatch = validateLimitField(matchBidLimit, 'Match bid limit');
+    const errCredit = validateLimitField(maxCreditPerPlayer, 'Max unpaid credit per player');
+    if (errTeam || errMatch || errCredit) {
+      return res.status(400).json({ success: false, message: errTeam || errMatch || errCredit });
+    }
+
+    await client.query('BEGIN');
+    const stateRes = await client.query('SELECT odds_config FROM tournament_state WHERE id = $1 FOR UPDATE', ['apl_2026']);
+    const existing = normalizeOddsConfig(stateRes.rows[0]?.odds_config);
+
+    const nextRaw = {
+      ...existing,
+      ...(teamBidLimit !== undefined ? { teamBidLimit } : {}),
+      ...(matchBidLimit !== undefined ? { matchBidLimit } : {}),
+      ...(stageBidLimits !== undefined ? { stageBidLimits } : {}),
+      ...(matchBidLimits !== undefined ? { matchBidLimits } : {}),
+      ...(allowPayLater !== undefined ? { allowPayLater: Boolean(allowPayLater) } : {}),
+      ...(maxCreditPerPlayer !== undefined ? { maxCreditPerPlayer } : {}),
+    };
+    const normalized = normalizeOddsConfig(nextRaw);
+
+    await client.query(
+      `UPDATE tournament_state SET odds_config = $1 WHERE id = 'apl_2026'`,
+      [JSON.stringify({ ...normalized, defaultOddsMigratedTo195: true })]
+    );
+    await client.query('COMMIT');
+
+    return res.json({
+      success: true,
+      message: `Bid limits updated (Team: ₹${normalized.teamBidLimit.toLocaleString('en-IN')} • Match: ₹${normalized.matchBidLimit.toLocaleString('en-IN')})!`,
+      oddsConfig: normalized,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('updateBidLimits error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update bid limits.' });
+  } finally {
+    client.release();
   }
 };
 
@@ -584,7 +773,7 @@ export const resetTournament = async (req, res) => {
   try {
     await query('DROP TABLE IF EXISTS deposits, withdrawals, bets, team_stats, tournament_state, matches, players, teams, otp_codes CASCADE');
     await initAndSeedDb();
-    await query('UPDATE users SET balance = 0.00');
+    await query('UPDATE users SET balance = 0.00, winnings_balance = 0.00');
     return res.json({ success: true, message: 'Tournament completely reset to initial state with ₹0.00 balances!' });
   } catch (err) {
     console.error('resetTournament error:', err);
@@ -681,10 +870,12 @@ export const processAdminDeposit = async (req, res) => {
     );
 
     if (action === 'approve') {
+      await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [deposit.user_id]);
       await client.query(
         'UPDATE users SET balance = balance + $1 WHERE id = $2',
         [deposit.amount, deposit.user_id]
       );
+      await allocateFundsToUnpaidBets(client, deposit.user_id, parseFloat(deposit.amount));
     }
 
     await client.query('COMMIT');
@@ -717,24 +908,31 @@ export const getAdminWithdrawals = async (req, res) => {
          w.created_at DESC`
     );
 
-    const withdrawals = result.rows.map(r => ({
-      id: r.id,
-      userId: r.user_id,
-      playerName: r.player_name,
-      playerEmail: r.player_email,
-      playerBalance: r.player_balance !== null ? parseFloat(r.player_balance) : null,
-      grossAmount: parseFloat(r.gross_amount),
-      feePct: parseFloat(r.fee_pct),
-      feeAmount: parseFloat(r.fee_amount),
-      netAmount: parseFloat(r.net_amount),
-      payoutMethod: r.payout_method || 'UPI',
-      payoutDetails: r.payout_details || '',
-      payoutNote: r.payout_note || '',
-      adminNote: r.admin_note || '',
-      status: r.status,
-      createdAt: r.created_at,
-      processedAt: r.processed_at,
-    }));
+    const withdrawals = result.rows.map(r => {
+      const grossAmount = parseFloat(r.gross_amount);
+      const feeableAmount = r.feeable_amount !== undefined && r.feeable_amount !== null
+        ? parseFloat(r.feeable_amount)
+        : grossAmount;
+      return {
+        id: r.id,
+        userId: r.user_id,
+        playerName: r.player_name,
+        playerEmail: r.player_email,
+        playerBalance: r.player_balance !== null ? parseFloat(r.player_balance) : null,
+        grossAmount,
+        feeableAmount,
+        feePct: parseFloat(r.fee_pct),
+        feeAmount: parseFloat(r.fee_amount),
+        netAmount: parseFloat(r.net_amount),
+        payoutMethod: r.payout_method || 'UPI',
+        payoutDetails: r.payout_details || '',
+        payoutNote: r.payout_note || '',
+        adminNote: r.admin_note || '',
+        status: r.status,
+        createdAt: r.created_at,
+        processedAt: r.processed_at,
+      };
+    });
 
     const summary = withdrawals.reduce(
       (acc, w) => {
@@ -798,9 +996,18 @@ export const processAdminWithdrawal = async (req, res) => {
     );
 
     if (action === 'reject') {
+      const restoreWinnings = withdrawal.feeable_amount !== undefined && withdrawal.feeable_amount !== null
+        ? parseFloat(withdrawal.feeable_amount)
+        : parseFloat(withdrawal.gross_amount);
       await client.query(
-        'UPDATE users SET balance = balance + $1 WHERE id = $2',
-        [withdrawal.gross_amount, withdrawal.user_id]
+        `UPDATE users
+         SET balance = balance + $1,
+             winnings_balance = LEAST(
+               GREATEST(0, balance + $1),
+               COALESCE(winnings_balance, 0) + $2
+             )
+         WHERE id = $3`,
+        [withdrawal.gross_amount, restoreWinnings, withdrawal.user_id]
       );
     }
 

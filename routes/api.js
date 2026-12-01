@@ -14,6 +14,8 @@ import {
   processAdminWithdrawal,
   getOddsConfig,
   updateOddsConfig,
+  updateBidLimits,
+  revokeUnpaidBetsHandler,
   toggleGlobalBetting, 
   toggleTeamBetting,
   toggleMatchBetting, 
@@ -59,6 +61,8 @@ router.get('/admin/withdrawals', verifyAdmin, getAdminWithdrawals);
 router.post('/admin/withdrawals/process', verifyAdmin, processAdminWithdrawal);
 router.get('/admin/odds-config', verifyAdmin, getOddsConfig);
 router.post('/admin/odds-config', verifyAdmin, updateOddsConfig);
+router.post('/admin/bid-limits', verifyAdmin, updateBidLimits);
+router.post('/admin/revoke-unpaid', verifyAdmin, revokeUnpaidBetsHandler);
 router.post('/admin/emergency-lock', verifyAdmin, toggleGlobalBetting);
 router.post('/admin/team-betting-lock', verifyAdmin, toggleTeamBetting);
 router.post('/admin/match-lock', verifyAdmin, toggleMatchBetting);

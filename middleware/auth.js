@@ -11,7 +11,7 @@ export const authenticateToken = async (req, res, next) => {
 
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET || 'apl_betting_secret_key_2026_super_secure');
-    const userRes = await query('SELECT id, email, name, balance, role FROM users WHERE id = $1', [decoded.id]);
+    const userRes = await query('SELECT id, email, name, balance, COALESCE(winnings_balance, 0) AS winnings_balance, role FROM users WHERE id = $1', [decoded.id]);
     
     if (userRes.rows.length === 0) {
       return res.status(401).json({ success: false, message: 'User not found or session expired.' });

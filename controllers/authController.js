@@ -100,7 +100,7 @@ export const verifyOtp = async (req, res) => {
 
       // New real-money accounts start with ₹0.00 balance until a deposit is approved
       const insertRes = await query(
-        `INSERT INTO users (id, email, name, balance, role) VALUES ($1, $2, $3, 0.00, 'player') RETURNING *`,
+        `INSERT INTO users (id, email, name, balance, winnings_balance, role) VALUES ($1, $2, $3, 0.00, 0.00, 'player') RETURNING *`,
         [userId, cleanEmail, displayName]
       );
       user = insertRes.rows[0];
@@ -124,6 +124,7 @@ export const verifyOtp = async (req, res) => {
         email: user.email,
         name: user.name,
         balance: parseFloat(user.balance),
+        winningsBalance: parseFloat(user.winnings_balance || 0),
         role: user.role
       }
     });
@@ -143,6 +144,7 @@ export const getMe = async (req, res) => {
         email: req.user.email,
         name: req.user.name,
         balance: parseFloat(req.user.balance),
+        winningsBalance: parseFloat(req.user.winnings_balance || 0),
         role: req.user.role
       }
     });

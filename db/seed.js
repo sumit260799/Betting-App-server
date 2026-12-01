@@ -1,9 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { query } from '../config/db.js';
+import { pool, query } from '../config/db.js';
 import { TEAMS, INITIAL_SCHEDULE } from '../data/tournamentData.js';
 import { DEFAULT_ODDS_CONFIG } from '../utils/oddsCalculator.js';
+import { finalizeTournamentChampion } from '../utils/betPaymentLedger.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -102,6 +103,35 @@ export async function initAndSeedDb() {
       `UPDATE tournament_state SET odds_config = $1 WHERE id = 'apl_2026'`,
       [JSON.stringify(DEFAULT_ODDS_CONFIG)]
     );
+  }
+
+  // Self-heal if Grand Final already finished with a winner while tournament_state was left in 'final'
+  const unfinalizedRes = await query(
+    `SELECT m.winner_id
+     FROM matches m
+     CROSS JOIN tournament_state ts
+     WHERE ts.id = 'apl_2026'
+       AND (m.id = 'final' OR m.stage = 'final')
+       AND m.status = 'completed'
+       AND COALESCE(m.is_tie, false) = false
+       AND m.winner_id IS NOT NULL
+       AND (ts.current_stage <> 'completed' OR ts.champion_id IS NULL)
+     LIMIT 1`
+  );
+  if (unfinalizedRes.rows.length > 0) {
+    const championId = unfinalizedRes.rows[0].winner_id;
+    const healClient = await pool.connect();
+    try {
+      await healClient.query('BEGIN');
+      await finalizeTournamentChampion(healClient, championId);
+      await healClient.query('COMMIT');
+      console.log(`🏆 Auto-finalized tournament champion (${championId}) from completed Grand Final.`);
+    } catch (healErr) {
+      await healClient.query('ROLLBACK');
+      console.error('Failed to auto-finalize champion on startup:', healErr);
+    } finally {
+      healClient.release();
+    }
   }
 
   // Optional demo seeding only when SEED_DEMO_DATA=true (disabled by default for real-money play)

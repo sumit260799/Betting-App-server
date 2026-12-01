@@ -1,16 +1,21 @@
 import { pool, query } from '../config/db.js';
-import { normalizeOddsConfig } from '../utils/oddsCalculator.js';
+import { normalizeOddsConfig, calculateWithdrawalBreakdown } from '../utils/oddsCalculator.js';
 
 const ALLOWED_PAYOUT_METHODS = new Set(['UPI', 'Cash', 'Bank Transfer']);
 
 function mapWithdrawalRow(r) {
+  const grossAmount = parseFloat(r.gross_amount);
+  const feeableAmount = r.feeable_amount !== undefined && r.feeable_amount !== null
+    ? parseFloat(r.feeable_amount)
+    : grossAmount;
   return {
     id: r.id,
     userId: r.user_id,
     playerName: r.player_name,
     playerEmail: r.player_email,
     playerBalance: r.player_balance !== undefined && r.player_balance !== null ? parseFloat(r.player_balance) : null,
-    grossAmount: parseFloat(r.gross_amount),
+    grossAmount,
+    feeableAmount,
     feePct: parseFloat(r.fee_pct),
     feeAmount: parseFloat(r.fee_amount),
     netAmount: parseFloat(r.net_amount),
@@ -24,7 +29,7 @@ function mapWithdrawalRow(r) {
   };
 }
 
-// Player requests a withdrawal; platform fee applies here (0% during betting)
+// Player requests a withdrawal; platform fee applies ONLY to winning payout returns (0% on deposit/disqualified stakes)
 export const createWithdrawal = async (req, res) => {
   const client = await pool.connect();
   try {
@@ -53,7 +58,10 @@ export const createWithdrawal = async (req, res) => {
 
     await client.query('BEGIN');
 
-    const userRes = await client.query('SELECT id, name, email, balance FROM users WHERE id = $1 FOR UPDATE', [userId]);
+    const userRes = await client.query(
+      'SELECT id, name, email, balance, COALESCE(winnings_balance, 0) AS winnings_balance FROM users WHERE id = $1 FOR UPDATE',
+      [userId]
+    );
     if (userRes.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ success: false, message: 'User account not found.' });
@@ -61,6 +69,24 @@ export const createWithdrawal = async (req, res) => {
 
     const user = userRes.rows[0];
     const currentBalance = parseFloat(user.balance);
+    const currentWinnings = Number(Math.min(Math.max(0, currentBalance), Math.max(0, parseFloat(user.winnings_balance || 0))).toFixed(2));
+
+    const unpaidRes = await client.query(
+      `SELECT COALESCE(SUM(amount - COALESCE(paid_amount, 0)), 0) AS unpaid_due
+       FROM bets
+       WHERE user_id = $1 AND status = 'active' AND COALESCE(paid_amount, 0) < amount`,
+      [userId]
+    );
+    const unpaidDue = Number(parseFloat(unpaidRes.rows[0]?.unpaid_due || 0).toFixed(2));
+
+    if (unpaidDue > 0 || currentBalance < 0) {
+      await client.query('ROLLBACK');
+      const totalDue = Math.max(unpaidDue, Number(Math.max(0, -currentBalance).toFixed(2)));
+      return res.status(400).json({
+        success: false,
+        message: `You have ₹${totalDue} in pending unpaid bets. Please clear your pending UPI dues before requesting a withdrawal.`,
+      });
+    }
 
     if (grossAmount > currentBalance) {
       await client.query('ROLLBACK');
@@ -73,27 +99,39 @@ export const createWithdrawal = async (req, res) => {
     const stateRes = await client.query('SELECT odds_config FROM tournament_state WHERE id = $1', ['apl_2026']);
     const { withdrawFeePct } = normalizeOddsConfig(stateRes.rows[0]?.odds_config);
 
-    const feeAmount = Number(((grossAmount * withdrawFeePct) / 100).toFixed(2));
-    const netAmount = Number((grossAmount - feeAmount).toFixed(2));
+    const breakdown = calculateWithdrawalBreakdown({
+      grossAmount,
+      winningsBalance: currentWinnings,
+      withdrawFeePct,
+    });
     const newBalance = Number((currentBalance - grossAmount).toFixed(2));
+    const newWinningsBalance = Number(Math.max(0, currentWinnings - breakdown.feeableAmount).toFixed(2));
 
-    await client.query('UPDATE users SET balance = $1 WHERE id = $2', [newBalance, userId]);
+    await client.query(
+      'UPDATE users SET balance = $1, winnings_balance = $2 WHERE id = $3',
+      [newBalance, newWinningsBalance, userId]
+    );
 
     const withdrawalId = `wd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const insertRes = await client.query(
-      `INSERT INTO withdrawals (id, user_id, player_name, player_email, gross_amount, fee_pct, fee_amount, net_amount, payout_method, payout_details, payout_note, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending')
+      `INSERT INTO withdrawals (id, user_id, player_name, player_email, gross_amount, feeable_amount, fee_pct, fee_amount, net_amount, payout_method, payout_details, payout_note, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'pending')
        RETURNING *`,
-      [withdrawalId, userId, user.name, user.email, grossAmount, withdrawFeePct, feeAmount, netAmount, payoutMethod, payoutDetails, payoutNote]
+      [withdrawalId, userId, user.name, user.email, grossAmount, breakdown.feeableAmount, withdrawFeePct, breakdown.feeAmount, breakdown.netAmount, payoutMethod, payoutDetails, payoutNote]
     );
 
     await client.query('COMMIT');
 
+    const feeNote = breakdown.feeableAmount > 0
+      ? `${withdrawFeePct}% fee applies only on ₹${breakdown.feeableAmount} winning returns: ₹${breakdown.feeAmount}`
+      : '0% fee (no winning returns in withdrawal)';
+
     return res.json({
       success: true,
-      message: `Withdrawal request submitted! Net receivable: ₹${netAmount} (${withdrawFeePct}% platform fee: ₹${feeAmount}).`,
+      message: `Withdrawal request submitted! Net receivable: ₹${breakdown.netAmount} (${feeNote}).`,
       withdrawal: mapWithdrawalRow(insertRes.rows[0]),
       newBalance,
+      newWinningsBalance,
     });
   } catch (err) {
     await client.query('ROLLBACK');
