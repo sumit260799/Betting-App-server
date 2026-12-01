@@ -1,5 +1,5 @@
 import express from 'express';
-import { sendOtp, verifyOtp, getMe, addFunds } from '../controllers/authController.js';
+import { sendOtp, verifyOtp, logoutUser, getMe, addFunds } from '../controllers/authController.js';
 import { placeBet, getUserBets, getAllBets } from '../controllers/betController.js';
 import { createDeposit, getMyDeposits } from '../controllers/depositController.js';
 import { createWithdrawal, getMyWithdrawals } from '../controllers/withdrawalController.js';
@@ -7,6 +7,7 @@ import { getTeams } from '../controllers/teamController.js';
 import { getMatches } from '../controllers/matchController.js';
 import { 
   verifyAdmin, 
+  verifyAdminAccess,
   getAdminBets,
   getAdminDeposits,
   processAdminDeposit,
@@ -33,6 +34,7 @@ const router = express.Router();
 // --- Auth Routes ---
 router.post('/auth/send-otp', sendOtp);
 router.post('/auth/verify-otp', verifyOtp);
+router.post('/auth/logout', logoutUser);
 router.get('/auth/me', authenticateToken, getMe);
 router.post('/auth/add-funds', authenticateToken, addFunds);
 
@@ -54,6 +56,7 @@ router.get('/withdrawals/my', authenticateToken, getMyWithdrawals);
 router.post('/withdrawals', authenticateToken, createWithdrawal);
 
 // --- Admin Routes ---
+router.post('/admin/verify', verifyAdmin, verifyAdminAccess);
 router.get('/admin/bets', verifyAdmin, getAdminBets);
 router.get('/admin/deposits', verifyAdmin, getAdminDeposits);
 router.post('/admin/deposits/process', verifyAdmin, processAdminDeposit);

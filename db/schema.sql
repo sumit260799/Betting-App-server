@@ -226,3 +226,22 @@ ALTER TABLE withdrawals
 
 CREATE INDEX IF NOT EXISTS idx_withdrawals_user_id ON withdrawals(user_id);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_status ON withdrawals(status);
+
+-- User Login / Logout Audit Logs (stored in DB for auditing; not rendered on UI)
+CREATE TABLE IF NOT EXISTS user_activity_logs (
+  id BIGSERIAL PRIMARY KEY,
+  user_id VARCHAR(100) REFERENCES users(id) ON DELETE SET NULL,
+  email VARCHAR(255) NOT NULL,
+  player_name VARCHAR(255),
+  event_type VARCHAR(20) NOT NULL CHECK (event_type IN ('login', 'logout')),
+  auth_method VARCHAR(50) DEFAULT 'email_otp',
+  ip_address VARCHAR(100),
+  user_agent TEXT,
+  details JSONB DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_activity_logs_user_id ON user_activity_logs(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_activity_logs_email ON user_activity_logs(email);
+CREATE INDEX IF NOT EXISTS idx_user_activity_logs_event_type ON user_activity_logs(event_type);
+CREATE INDEX IF NOT EXISTS idx_user_activity_logs_created_at ON user_activity_logs(created_at DESC);

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { pool, query } from '../config/db.js';
 import { initAndSeedDb } from '../db/seed.js';
 import {
@@ -14,15 +15,35 @@ import {
   finalizeTournamentChampion,
 } from '../utils/betPaymentLedger.js';
 
-// Verify admin pin
-export const verifyAdmin = (req, res, next) => {
-  const pin = req.headers['x-admin-pin'] || req.body?.adminPin;
-  const validPin = process.env.ADMIN_PIN || 'admin2026';
+function timingSafeMatch(provided, expected) {
+  const hashA = crypto.createHash('sha256').update(String(provided)).digest();
+  const hashB = crypto.createHash('sha256').update(String(expected)).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
 
-  if (pin !== validPin && pin !== 'admin') {
+// Verify admin pin strictly against process.env.ADMIN_PIN (no hardcoded fallback)
+export const verifyAdmin = (req, res, next) => {
+  const validPin = process.env.ADMIN_PIN ? String(process.env.ADMIN_PIN).trim() : '';
+  if (!validPin) {
+    console.error('ADMIN_PIN environment variable is not configured.');
+    return res.status(500).json({
+      success: false,
+      message: 'Server configuration error: ADMIN_PIN environment variable is not set.',
+    });
+  }
+
+  const rawPin = req.headers['x-admin-pin'] ?? req.body?.adminPin;
+  const pin = rawPin !== undefined && rawPin !== null ? String(rawPin) : '';
+
+  if (!pin || !timingSafeMatch(pin, validPin)) {
     return res.status(403).json({ success: false, message: 'Unauthorized. Invalid admin passcode.' });
   }
-  next();
+  return next();
+};
+
+// Explicit admin PIN verification endpoint for frontend Admin unlock modal
+export const verifyAdminAccess = (req, res) => {
+  return res.json({ success: true, message: 'Admin access verified.' });
 };
 
 // Get all bets with full player details (name, email, balance), match & team info for Admin
